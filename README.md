@@ -6,8 +6,9 @@
 多个槽按计划 tick、任务名升序处理。失败回调的槽已消费，异常向上传播，
 未尝试的其他任务可在同一 tick 再推进。相同 tick 不会重复执行同一槽。
 
-Python 3.9+，仅标准库。时钟由调用方提供，非负单调整数；无后台线程、
-持久化、跨进程接管、回调超时或重入。回调不自行修改或推进调度。
+Python 3.9+，仅标准库。时钟由调用方提供，非负单调整数；没有后台线程。
+旧式任务和分阶段维护的回调、保护窗口与阶段现场仍只在内存中；报告路径额外提供
+本地事务持久化和进程重启恢复。回调不自行修改或推进调度。
 样例使用固定时钟和临时维护文件，不靠等待。
 
 ```sh
@@ -79,3 +80,72 @@ schedule.protect("P", 6, 10)  # -> bool
    tick 再次 `advance(now)`，以派发尚未尝试的其他任务。
 
 测试全部使用内存中的真实回调记录和 `protect(...)` 返回值，无网络、无等待。
+
+## 断电不丢的报告路径
+
+启用报告时必须同时提供 `report_db`、`report_agent` 和 `receiver`；不启用时仍
+使用原来的无参构造，时钟也仍接受任意大的非负整数：
+
+```python
+schedule = Schedule(
+    report_db="/var/lib/inspection/reports.sqlite3",
+    report_agent="agent-1",
+    receiver=receiver,
+)
+schedule.add_report(
+    "temperature",
+    first=0,
+    period=100,
+    grace=2,
+    collect=lambda due, now: read_sensor(),  # returns bytes, 1..4096 bytes
+)
+```
+
+- `report_db` 是本地可靠状态路径（标准库 SQLite）；若传入已存在的目录，状态
+  文件为其中的 `schedule_reports.sqlite3`。同一路径只供同一 `report_agent`
+  的一个进程使用。重启时沿用路径、代理标识和相同的名称/计划，并在第一次
+  `advance` 前重新登记 `collect`。
+- 报告名与 `add`、`add_maintenance` 共用命名空间；最多 16 个报告源。名称和
+  代理标识均为 1–64 字符的非空字符串；`first/period/grace` 采用分阶段任务的
+  非布尔整数边界。报告模式的 `advance(now)` 限定 `0 <= now <= 10**12`，并从
+  状态中恢复单调时钟。
+- `collect(due, now)` 只在实际推进到宽限内候选槽时调用，返回 `bytes` 且长度
+  为 1–4096。采样回调抛错时原样传播；返回类型或长度非法时抛 `ValueError`。
+  这两种情况都不消费该槽、不接受样本，也不调用接收端。
+
+`receiver` 由调用者注入，需提供：
+
+```python
+receiver.append((report_agent, name, due), payload)
+receiver.lookup((report_agent, name, due))
+```
+
+键中的 `due` 是计划 tick，不是实际采样 tick。`append` 正常返回即视为已提交；
+相同键和相同字节可以安全重推，接收端必须保持只有一条记录，同键不同字节不能
+覆盖。`lookup` 返回已提交字节或确定未提交的 `None`；两个方法都可能抛
+`TimeoutError`，超时不能证明提交结果。
+
+每个代理始终至多有一个“已接受但未确认”的样本。接受样本时，本地事务会同时
+持久化键字段、原始字节和该报告源已推进的槽位；此后只交付这份原始字节，重启后
+也不会调用新的采样函数冒充它。每次 `advance`：
+
+1. 先执行原有旧式任务和分阶段维护，再执行报告路径；报告不产生新的
+   `Observation`、不占维护池，也不受 `protect` 窗口拦截。
+2. 对留存样本最多调用一次 `lookup`。查到相同字节才删除本地位置；查到不同字节
+   会抛 `ReportConflictError`（同时是 `ValueError` 和 `RuntimeError`）并保留
+   样本。`lookup` 的 `TimeoutError` 按状态不明处理。
+3. 若样本尚未确认且本 tick 还有追加额度，就调用一次幂等 `append`。每个代理
+   每个 tick 最多一次 `append`；调用前先把该 tick 的额度持久化，因此超时、
+   同 tick 重推、进程重启或“预留后、调用前死亡”都不会增加额度。接收端
+   `TimeoutError` 不会从 `advance` 向上抛，样本继续保留并在后续推进交付。
+4. 只有查到相同字节或 `append` 正常返回才释放位置。状态仍不明时绝不采集新
+   样本。位置空闲后才按原算术合并各报告源的最新未消费槽：过宽限槽只消费不
+   采样，宽限内候选按 `(due, name)` 选一个，每次推进最多接受一份新样本。
+5. 若旧样本由 `lookup` 确认而未花费本 tick 追加额度，新样本可在同一次推进
+   追加；若本 tick 的一次 `append` 已用于旧样本，仍会采集并持久化当前宽限内
+   的新样本，但只能等后续 tick 用接受时的字节交付。位置占满时不提前消费宽限内
+   槽位；释放后按实际 tick 重算，过期槽不补采。
+
+`test_reports.py` 除进程内恢复测试外，还使用标准库子进程和接收端内的
+`os._exit(...)` 可控提交后/提交前断电点，核对跨进程保留的键、原始字节、采样
+次数和每 tick 追加额度；无网络、无睡眠。
