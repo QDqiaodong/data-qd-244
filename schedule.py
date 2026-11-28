@@ -1,6 +1,8 @@
 """Clock-driven periodic maintenance with bounded misfire handling."""
+import itertools
 import os
 import sqlite3
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 
@@ -21,6 +23,13 @@ MAX_REPORT_PAYLOAD = 4096
 MAX_REPAIRS = 4
 MAX_REPAIR_POOLS = 3
 MAX_REPAIR_PLAN_WINDOW = 24
+
+# Bounds specific to backup media retirement.  The store layout guarantees at
+# most 64 initial objects, 8 restore points, and 1 to 4096 data bytes per
+# record; the retention validates what it relies on.
+MAX_RETIRE_OBJECTS = 64
+MAX_RETIRE_POINTS = 8
+MAX_RECORD_DATA = 4096
 
 
 @dataclass(frozen=True)
@@ -133,6 +142,362 @@ def _overlaps(start, end, other_start, other_end):
     return start < other_end and other_start < end
 
 
+class BackupRetention:
+    """Promised restore points migrated off a retiring backup medium.
+
+    ``store`` is injected by the caller and provides ``keys(pool)``,
+    ``get(pool, key)``, create-only ``put(pool, key, record)``, and
+    ``delete(pool, key)``.  Records are ``(parent, offset, data)`` tuples: a
+    ``None`` parent marks a full record (``offset == 0``), otherwise the
+    parent's restored bytes are overwritten from ``offset`` with ``data``.
+
+    Every point in ``points`` (restore point name -> logical object key) is
+    pinned at registration; no points are added later.  ``restore(point)``
+    returns the point's full bytes and raises ``KeyError`` for unknown or
+    released points.  ``unpin(point)`` releases a promise; releasing the
+    same known point twice is not an error.
+
+    Bound to a single-phase maintenance task through
+    ``Schedule.attach_backup_retirement``, the retention moves every
+    still-promised chain onto the destination pool before the destructive
+    cleanup callback may start.  Three quotas, measured by ``len(data)``,
+    bound one migration attempt: ``peak_bytes`` caps the destination pool's
+    total occupancy at any moment during migration (original objects plus
+    staging), ``write_bytes`` caps the bytes written to the destination in
+    one attempt (including refused puts), and ``settled_bytes`` caps the
+    destination's actual occupancy when the cleanup callback starts.
+    """
+
+    def __init__(self, store, *, source, destination, points,
+                 peak_bytes, write_bytes, settled_bytes):
+        if not all(callable(getattr(store, method, None))
+                   for method in ("keys", "get", "put", "delete")):
+            raise ValueError(
+                "store must provide callable keys(pool), get(pool, key), "
+                "put(pool, key, record), and delete(pool, key) methods")
+        if type(source) is not str or not source:
+            raise ValueError("source must be a nonempty pool name")
+        if type(destination) is not str or not destination:
+            raise ValueError("destination must be a nonempty pool name")
+        if source == destination:
+            raise ValueError("source and destination must be different pools")
+        if not isinstance(points, Mapping) \
+                or len(points) > MAX_RETIRE_POINTS:
+            raise ValueError(
+                "points must map at most 8 restore point names to logical "
+                "object keys")
+        promised = {}
+        for name, key in points.items():
+            if not _valid_name(name):
+                raise ValueError(
+                    "restore point names must be 1 to 64 character strings")
+            if type(key) is not str or not key:
+                raise ValueError(
+                    "logical object keys must be nonempty strings")
+            promised[name] = key
+        quotas = (peak_bytes, write_bytes, settled_bytes)
+        if any(not _is_int(quota) or quota < 0 for quota in quotas):
+            raise ValueError("migration quotas must be nonnegative integers")
+
+        self._store = store
+        self._source = source
+        self._destination = destination
+        self._points = promised
+        self._peak_bytes = peak_bytes
+        self._write_bytes = write_bytes
+        self._settled_bytes = settled_bytes
+        self._schedule = None
+
+        # Committed object locations.  Staging is tracked separately during
+        # an attempt and only lands here at directory commit.
+        self._location = {}
+        for pool in (source, destination):
+            for key in store.keys(pool):
+                if key in self._location:
+                    raise ValueError(
+                        "initial object keys must be unique across both pools")
+                self._location[key] = pool
+        if len(self._location) > MAX_RETIRE_OBJECTS:
+            raise ValueError("at most 64 initial objects are supported")
+        for key in self._location:
+            self._record(key)
+        for key in promised.values():
+            if key not in self._location:
+                raise ValueError("restore point keys must exist in a pool")
+            self._chain(key)
+
+    @property
+    def source(self):
+        return self._source
+
+    @property
+    def destination(self):
+        return self._destination
+
+    def restore(self, point):
+        """Return the promised point's full bytes from the object store.
+
+        Read-only: safe to call from the cleanup callback.  Unknown or
+        released points raise ``KeyError``.
+        """
+        return self._restore_key(self._points[point])
+
+    def unpin(self, point):
+        """Release a restore point promise; unknown points are ignored."""
+        if self._schedule is not None and self._schedule._running:
+            raise RuntimeError("cannot alter backup promises during advance")
+        self._points.pop(point, None)
+
+    def _record(self, key):
+        record = self._store.get(self._location[key], key)
+        try:
+            parent, offset, data = record
+        except (TypeError, ValueError):
+            raise ValueError(
+                "records must be (parent, offset, data) tuples") from None
+        if parent is not None and type(parent) is not str:
+            raise ValueError("a record parent must be None or an object key")
+        if not _is_int(offset) or offset < 0:
+            raise ValueError("a record offset must be a nonnegative integer")
+        if parent is None and offset != 0:
+            raise ValueError("full records must start at offset 0")
+        if not isinstance(data, (bytes, bytearray)) \
+                or not 1 <= len(data) <= MAX_RECORD_DATA:
+            raise ValueError("record data must be 1 to 4096 bytes")
+        return parent, offset, bytes(data)
+
+    def _chain(self, key):
+        """Keys from ``key`` up to its full root record, terminal first."""
+        order = []
+        current = key
+        while current not in order:
+            if current not in self._location:
+                raise ValueError("backup chains must be acyclic and complete")
+            order.append(current)
+            parent, _, _ = self._record(current)
+            if parent is None:
+                return order
+            current = parent
+        raise ValueError("backup chains must be acyclic and complete")
+
+    def _chain_if_local(self, key, pool):
+        """Whether ``key``'s whole chain currently resolves inside ``pool``."""
+        current = key
+        seen = set()
+        while current not in seen:
+            if self._location.get(current) != pool:
+                return False
+            seen.add(current)
+            parent, _, _ = self._record(current)
+            if parent is None:
+                return True
+            current = parent
+        return False
+
+    def _restore_key(self, key):
+        parent, offset, data = self._record(key)
+        if parent is None:
+            return data
+        base = self._restore_key(parent)
+        return base[:offset] + data + base[offset + len(data):]
+
+    def _fresh_key(self, point, taken):
+        base = f"{point}@{self._destination}"
+        candidate = base
+        suffix = 0
+        while candidate in self._location or candidate in taken:
+            suffix += 1
+            candidate = f"{base}#{suffix}"
+        return candidate
+
+    def _migrate_attempt(self):
+        """Move every still-promised chain onto the destination pool.
+
+        Returns ``True`` when a quota-compliant landing exists and the
+        directory has been committed; the cleanup callback may then run.
+        Returns ``False`` without consuming anything when no compliant
+        landing exists or the destination refuses a write: all promises are
+        kept, this attempt's staging is removed, and the migrator never
+        deletes source objects.
+        """
+        if not self._points:
+            return True
+        plan = self._plan()
+        if plan is None:
+            return False
+        created, rekeyed, obsolete = plan
+        staging = []
+        try:
+            for key, record in created:
+                self._store.put(self._destination, key, record)
+                staging.append(key)
+        except OSError:
+            # The refused put created nothing; remove this attempt's
+            # staging and leave every promise and source object untouched.
+            for key in staging:
+                self._store.delete(self._destination, key)
+            return False
+        # Directory commit: promised chains now resolve on the destination.
+        for key, _record in created:
+            self._location[key] = self._destination
+        self._points.update(rekeyed)
+        # Only after the commit may records it replaced be collected.
+        for key in obsolete:
+            self._store.delete(self._destination, key)
+            del self._location[key]
+        return True
+
+    def _plan(self):
+        """Choose a quota-compliant migration plan, or return ``None``.
+
+        A plan is ``(created, rekeyed, obsolete)``: records to create on the
+        destination pool in write order, promised points to re-key at the
+        directory commit, and replaced destination records to collect after
+        the commit.  Each promised point may move its missing chain records
+        verbatim, land as a full mirror of its restored bytes, or graft its
+        terminal delta onto an existing destination object whose restored
+        bytes equal the original parent's.
+        """
+        promised = self._points
+        dest = self._destination
+        location = self._location
+
+        chains = {name: self._chain(key) for name, key in promised.items()}
+        records = {}
+
+        def record_of(key):
+            record = records.get(key)
+            if record is None:
+                record = records[key] = self._record(key)
+            return record
+
+        for chain in chains.values():
+            for key in chain:
+                record_of(key)
+
+        dest_keys = [key for key, pool in location.items() if pool == dest]
+        occupancy = sum(len(record_of(key)[2]) for key in dest_keys)
+        restored = {name: self._restore_key(key)
+                    for name, key in promised.items()}
+
+        # Graft parents: destination objects whose whole chain already
+        # resolves inside the destination pool, indexed by restored bytes.
+        dest_restored = {}
+        for key in dest_keys:
+            if self._chain_if_local(key, dest):
+                dest_restored.setdefault(self._restore_key(key), key)
+
+        names = list(promised)
+        option_sets = []
+        for name in names:
+            chain = chains[name]
+            options = ["move"]
+            if any(location[key] != dest for key in chain):
+                options.append("mirror")
+                parent = records[chain[0]][0]
+                if parent is not None:
+                    graft = dest_restored.get(self._restore_key(parent))
+                    if graft is not None:
+                        options.append(("graft", graft))
+            option_sets.append(options)
+
+        best = None
+        for combo in itertools.product(
+                *(range(len(options)) for options in option_sets)):
+            plan = self._evaluate_plan(
+                combo, names, option_sets, chains, records, record_of,
+                restored, occupancy)
+            if plan is not None and (best is None or plan[0] < best[0]):
+                best = plan
+        if best is None:
+            return None
+
+        _, created, _, obsolete = best
+        concrete = []
+        rekeyed = {}
+        taken = set()
+        for key, record in created:
+            if type(key) is tuple:  # ("@", point) placeholder for a new key
+                fresh = self._fresh_key(key[1], taken)
+                taken.add(fresh)
+                concrete.append((fresh, record))
+                rekeyed[key[1]] = fresh
+            else:
+                concrete.append((key, record))
+        return concrete, rekeyed, obsolete
+
+    def _evaluate_plan(self, combo, names, option_sets, chains, records,
+                       record_of, restored, occupancy):
+        """Score one option combination; ``None`` when it breaks a quota."""
+        dest = self._destination
+        created = []       # (key, record); re-keyed terminals use ("@", name)
+        created_map = {}
+        terminals = {}
+        writes = 0
+        for name, options, choice in zip(names, option_sets, combo):
+            option = options[choice]
+            chain = chains[name]
+            if option == "move":
+                terminals[name] = chain[0]
+                for key in reversed(chain):  # root records first
+                    if self._location[key] == dest or key in created_map:
+                        continue
+                    record = records[key]
+                    created_map[key] = record
+                    created.append((key, record))
+                    writes += len(record[2])
+            elif option == "mirror":
+                marker = ("@", name)
+                terminals[name] = marker
+                record = (None, 0, restored[name])
+                created_map[marker] = record
+                created.append((marker, record))
+                writes += len(record[2])
+            else:  # ("graft", parent_key): original delta, equivalent parent
+                marker = ("@", name)
+                terminals[name] = marker
+                _parent, offset, data = records[chain[0]]
+                record = (option[1], offset, data)
+                created_map[marker] = record
+                created.append((marker, record))
+                writes += len(record[2])
+
+        # Keys reachable from the promised terminals after the directory
+        # commit; replaced destination records outside this set are garbage.
+        reachable = set()
+        stack = list(terminals.values())
+        while stack:
+            key = stack.pop()
+            if key in reachable:
+                continue
+            reachable.add(key)
+            record = created_map.get(key)
+            if record is None:
+                record = record_of(key)
+            if record[0] is not None:
+                stack.append(record[0])
+
+        obsolete = []
+        collected = 0
+        for name, options, choice in zip(names, option_sets, combo):
+            if options[choice] == "move":
+                continue
+            old = chains[name][0]
+            if old in obsolete or old in reachable:
+                continue
+            if self._location[old] != dest:
+                continue  # the migrator never deletes source objects
+            obsolete.append(old)
+            collected += len(record_of(old)[2])
+
+        peak = occupancy + writes
+        settled = occupancy + writes - collected
+        if (writes > self._write_bytes or peak > self._peak_bytes
+                or settled > self._settled_bytes):
+            return None
+        return (writes, len(created)), created, terminals, obsolete
+
+
 class Schedule:
     """Coalesce missed slots, then check the newest slot's execution deadline."""
 
@@ -143,6 +508,7 @@ class Schedule:
         self._repairs = {}
         self._repair_order = []
         self._pools = {}
+        self._retirement = None
         self._clock = None
         self._running = False
         self._db = None
@@ -338,6 +704,32 @@ class Schedule:
         self._maintenance[name] = task
         if pool not in self._pools:
             self._pools[pool] = _Pool()
+
+    def attach_backup_retirement(self, name, retention):
+        """Bind a backup media retirement to a single-phase maintenance task.
+
+        The task must be registered with ``add_maintenance`` on the
+        retention's source pool.  At most one retirement may be bound per
+        schedule; without a binding every interface keeps its original
+        contract.
+        """
+        if self._running:
+            raise RuntimeError("cannot alter a schedule during advance")
+        if not isinstance(retention, BackupRetention):
+            raise ValueError("retention must be a BackupRetention")
+        if type(name) is not str or name not in self._maintenance:
+            raise ValueError("unknown maintenance task")
+        task = self._maintenance[name]
+        if task.pool != retention.source:
+            raise ValueError("the task's pool must be the retention source")
+        if len(task.durations) != 1:
+            raise ValueError("backup retirement requires a single-phase task")
+        if self._retirement is not None:
+            raise ValueError("at most one backup retirement per schedule")
+        if retention._schedule is not None:
+            raise ValueError("retention is already bound to a schedule")
+        self._retirement = (name, retention)
+        retention._schedule = self
 
     def add_report(self, name, *, first, period, grace, collect):
         if self._running:
@@ -1006,6 +1398,16 @@ class Schedule:
                     continue
                 if not self._interval_fits(
                         now, task.durations[0], pool_state.window):
+                    continue
+
+                # A bound backup retirement must land every still-promised
+                # restore point on the destination pool before the
+                # destructive callback may start.  A failed attempt neither
+                # consumes the slot nor runs the callback; later advances
+                # re-evaluate under the usual slot and grace rules.
+                retirement = self._retirement
+                if retirement is not None and retirement[0] == name \
+                        and not retirement[1]._migrate_attempt():
                     continue
 
                 # Consume the slot before invoking user code.  A raised
