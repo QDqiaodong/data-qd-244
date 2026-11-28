@@ -16,6 +16,12 @@ MAX_REPORT_SOURCES = 16
 MAX_NAME_LENGTH = 64
 MAX_REPORT_PAYLOAD = 4096
 
+# Bounds specific to the on-demand repair promise capability.  The legacy
+# interfaces deliberately keep their own, larger limits.
+MAX_REPAIRS = 4
+MAX_REPAIR_POOLS = 3
+MAX_REPAIR_PLAN_WINDOW = 24
+
 
 @dataclass(frozen=True)
 class Observation:
@@ -61,6 +67,35 @@ class _Run:
 class _Pool:
     window: object = None  # ``(start, end)`` while a promise is retained
     run: object = None
+    repair: object = None  # ``(start, end)`` while a repair phase occupies it
+
+
+@dataclass
+class _Repair:
+    """An accepted on-demand repair promise and its live scheduling state."""
+
+    name: str
+    earliest: int
+    inspect_by: int
+    deadline: int
+    inspect_duration: int
+    deliver_duration: int
+    inspect_pools: tuple
+    deliver_pools: tuple
+    inspect: object
+    deliver: object
+    status: str = "waiting"  # waiting | inspected | delivered | failed
+    inspect_start: object = None
+    inspect_end: object = None
+    inspect_pool: object = None
+    deliver_start: object = None
+    deliver_end: object = None
+    deliver_pool: object = None
+    material: object = None
+    workspace_held: bool = False
+    # A failed phase still physically occupies its pool to this endpoint, so
+    # the shared workspace cannot be handed to another repair before it.
+    workspace_blocked_until: object = None
 
 
 @dataclass
@@ -105,6 +140,8 @@ class Schedule:
         self._jobs = {}
         self._maintenance = {}
         self._reports = {}
+        self._repairs = {}
+        self._repair_order = []
         self._pools = {}
         self._clock = None
         self._running = False
@@ -245,6 +282,7 @@ class Schedule:
             raise RuntimeError("cannot alter a schedule during advance")
         if (not _valid_name(name) or name in self._jobs
                 or name in self._maintenance or name in self._reports
+                or name in self._repairs
                 or any(type(x) is not int for x in (first, period, grace))
                 or first < 0 or period < 1 or not 0 <= grace < period
                 or not callable(action)):
@@ -257,7 +295,7 @@ class Schedule:
 
         if (not _valid_name(name)
                 or name in self._jobs or name in self._maintenance
-                or name in self._reports):
+                or name in self._reports or name in self._repairs):
             raise ValueError("invalid maintenance task name")
         if type(pool) is not str or not pool:
             raise ValueError("pool must be a nonempty string")
@@ -310,7 +348,7 @@ class Schedule:
                 "and receiver to Schedule(...)")
         if (not _valid_name(name)
                 or name in self._jobs or name in self._maintenance
-                or name in self._reports):
+                or name in self._reports or name in self._repairs):
             raise ValueError("invalid report name")
         if len(self._reports) >= MAX_REPORT_SOURCES:
             raise ValueError("at most 16 report sources are supported")
@@ -385,14 +423,293 @@ class Schedule:
             return False
 
         # An already started phase has a credible half-open occupancy.  Do not
-        # accept a promise which would intersect it.
+        # accept a promise which would intersect it.  Repair phases actually
+        # occupying this pool are real occupancies in exactly the same way.
         run = pool_state.run
         if run is not None:
             if _overlaps(start, end, run.phase_start, run.hold_end):
                 return False
+        if pool_state.repair is not None:
+            if _overlaps(start, end, pool_state.repair[0], pool_state.repair[1]):
+                return False
+
+        # The new window must keep every accepted, non-failed repair promise
+        # deliverable on time.  Unstarted repair phases may be re-planned;
+        # phases already running cannot move.  Rejection leaves all prior
+        # promises untouched and runs no callbacks.
+        if not self._repairs_feasible(extra_windows={pool: (start, end)}):
+            return False
 
         pool_state.window = (start, end)
         return True
+
+    def reserve_repair(self, name, *, earliest, inspect_by, deadline,
+                       durations, pools, inspect, deliver) -> bool:
+        """Accept an on-demand repair promise, or refuse without side effects."""
+        if self._running:
+            raise RuntimeError("cannot alter a schedule during advance")
+
+        if not _valid_name(name) or name in self._jobs or name in self._maintenance \
+                or name in self._reports or name in self._repairs:
+            raise ValueError("invalid repair name")
+        if not all(_is_int(value) for value in
+                   (earliest, inspect_by, deadline)):
+            raise ValueError("repair time points must be non-boolean integers")
+        current_tick = self._clock if self._clock is not None else 0
+        if not (current_tick <= earliest <= inspect_by <= deadline):
+            raise ValueError("repair time points must be ordered and not in the past")
+        if deadline - earliest > MAX_REPAIR_PLAN_WINDOW:
+            raise ValueError("repair planning window must span at most 24 ticks")
+
+        if not isinstance(durations, (list, tuple)) or len(durations) != 2:
+            raise ValueError("repair durations must be two positive integers")
+        inspect_duration, deliver_duration = durations
+        if (not _is_int(inspect_duration) or not _is_int(deliver_duration)
+                or not 1 <= inspect_duration <= MAX_PHASE_DURATION
+                or not 1 <= deliver_duration <= MAX_PHASE_DURATION):
+            raise ValueError("repair phase durations must be positive integers")
+
+        if not isinstance(pools, (list, tuple)) or len(pools) != 2:
+            raise ValueError("pools must be two nonempty groups of pool names")
+        inspect_group, deliver_group = pools
+        if not isinstance(inspect_group, (list, tuple)) \
+                or not isinstance(deliver_group, (list, tuple)) \
+                or not inspect_group or not deliver_group:
+            raise ValueError("each repair pool group must be nonempty")
+        inspect_pools = tuple(inspect_group)
+        deliver_pools = tuple(deliver_group)
+        if any(type(pool) is not str or not pool or pool not in self._pools
+               for pool in inspect_pools + deliver_pools):
+            raise ValueError("repair pools must be registered nonempty pool names")
+        if len(set(inspect_pools + deliver_pools)) > MAX_REPAIR_POOLS:
+            raise ValueError("a repair may involve at most three pools")
+        if not callable(inspect) or not callable(deliver):
+            raise ValueError("repair callbacks must be callable")
+
+        active = [repair for repair in self._repairs.values()
+                  if repair.status in ("waiting", "inspected")]
+        if len(active) >= MAX_REPAIRS:
+            raise ValueError("at most four live repairs are supported")
+
+        repair = _Repair(
+            name=name,
+            earliest=earliest,
+            inspect_by=inspect_by,
+            deadline=deadline,
+            inspect_duration=inspect_duration,
+            deliver_duration=deliver_duration,
+            inspect_pools=inspect_pools,
+            deliver_pools=deliver_pools,
+            inspect=inspect,
+            deliver=deliver,
+        )
+
+        # Refusal runs no callbacks and leaves no occupancy behind.
+        if not self._repairs_feasible(candidate=repair):
+            return False
+
+        self._repairs[name] = repair
+        self._repair_order.append(name)
+        return True
+
+    def repair_status(self, name) -> str:
+        if type(name) is not str or name not in self._repairs:
+            raise ValueError("unknown repair name")
+        return self._repairs[name].status
+
+    @staticmethod
+    def _interval_free(start, end, obstacles):
+        """Half-open interval against a list of half-open obstacles."""
+        return all(not _overlaps(start, end, other_start, other_end)
+                   for other_start, other_end in obstacles)
+
+    def _marker_owner(self, pool_name, marker):
+        for repair in self._repairs.values():
+            if repair.inspect_pool == pool_name \
+                    and repair.inspect_start == marker[0] \
+                    and repair.inspect_end == marker[1]:
+                return repair
+            if repair.deliver_pool == pool_name \
+                    and repair.deliver_start == marker[0] \
+                    and repair.deliver_end == marker[1]:
+                return repair
+        return None
+
+    def _repairs_feasible(self, candidate=None, extra_windows=None,
+                          locked=None, exclude=()):
+        """Decide whether every live repair promise can be honored on time.
+
+        The scheduler runs an eager, deterministic policy, so feasibility is
+        tested by simulating that exact policy tick by tick rather than by a
+        search whose answer the runtime could not reproduce.  Started phases
+        are fixed; unstarted phases are placed as early as real constraints
+        allow.  A single shared workspace serves one repair at a time,
+        including the gap between its two phases.  Bounds are tiny (at most four
+        repairs, three pools, twenty-four ticks), so the simulation is cheap.
+
+        ``locked`` fixes one repair's inspection as if it had just run,
+        ``{id(repair): (pool, start, end)}``; ``exclude`` drops repairs when
+        deciding which over-committed promise must fail.
+        """
+        extra_windows = extra_windows or {}
+        locked = locked or {}
+        excluded_ids = {id(repair) for repair in exclude}
+
+        repairs = [repair for repair in self._repairs.values()
+                   if repair.status in ("waiting", "inspected")
+                   and id(repair) not in excluded_ids]
+        if candidate is not None:
+            repairs.append(candidate)
+        if not repairs:
+            return True
+
+        now = self._clock if self._clock is not None else 0
+        order_index = {name: i for i, name in enumerate(self._repair_order)}
+
+        def accepted_order(repair):
+            return order_index.get(repair.name, len(order_index))
+
+        # Per-pool half-open occupancies and protection windows used by the
+        # simulation.  Terminal (delivered/failed) repair markers and running
+        # maintenance are fixed obstacles; live repair markers are produced by
+        # the simulation itself.
+        live_ids = {id(repair) for repair in repairs}
+        pool_busy = {pool_name: [] for pool_name in self._pools}
+        windows = {pool_name: [] for pool_name in self._pools}
+        for pool_name, pool_state in self._pools.items():
+            if pool_state.window is not None:
+                windows[pool_name].append(pool_state.window)
+            run = pool_state.run
+            if run is not None:
+                pool_busy[pool_name].append(
+                    (run.phase_start, run.hold_end))
+            if pool_state.repair is not None:
+                owner = self._marker_owner(pool_name, pool_state.repair)
+                if owner is None or id(owner) not in live_ids:
+                    pool_busy[pool_name].append(pool_state.repair)
+        for pool_name, window in extra_windows.items():
+            windows[pool_name].append(window)
+
+        # Local per-repair simulation state, never touching the real objects.
+        sim = {}
+        for repair in repairs:
+            if id(repair) in locked:
+                pool_name, start, end = locked[id(repair)]
+                state = {"status": "inspected", "inspect_pool": pool_name,
+                         "inspect_start": start, "inspect_end": end,
+                         "deliver_pool": None, "deliver_start": None,
+                         "deliver_end": None, "held": True}
+                pool_busy[pool_name].append((start, end))
+            elif repair.status == "inspected":
+                state = {"status": "inspected",
+                         "inspect_pool": repair.inspect_pool,
+                         "inspect_start": repair.inspect_start,
+                         "inspect_end": repair.inspect_end,
+                         "deliver_pool": None, "deliver_start": None,
+                         "deliver_end": None, "held": True}
+                pool_busy[repair.inspect_pool].append(
+                    (repair.inspect_start, repair.inspect_end))
+            else:
+                state = {"status": "waiting", "inspect_pool": None,
+                         "inspect_start": None, "inspect_end": None,
+                         "deliver_pool": None, "deliver_start": None,
+                         "deliver_end": None, "held": False}
+            sim[id(repair)] = state
+
+        def free(pool_name, start, end):
+            return self._interval_free(start, end, pool_busy[pool_name]) \
+                and self._interval_free(start, end, windows[pool_name])
+
+        def workspace_owner_state():
+            for repair in repairs:
+                state = sim[id(repair)]
+                if state["status"] == "inspected" and state["held"]:
+                    return repair, state
+            return None
+
+        def try_deliver(repair, state, tick):
+            if tick < state["inspect_end"]:
+                return False
+            end = tick + repair.deliver_duration
+            if end > repair.deadline:
+                return False
+            for pool_name in repair.deliver_pools:
+                # An ended inspection marker merely touches the new interval.
+                if not free(pool_name, tick, end):
+                    continue
+                state["deliver_pool"] = pool_name
+                state["deliver_start"] = tick
+                state["deliver_end"] = end
+                state["status"] = "delivered"
+                state["held"] = False
+                pool_busy[pool_name].append((tick, end))
+                return True
+            return False
+
+        def try_inspect(repair, state, tick):
+            if tick < repair.earliest:
+                return False
+            end = tick + repair.inspect_duration
+            if end > repair.inspect_by:
+                return False
+            for pool_name in repair.inspect_pools:
+                if not free(pool_name, tick, end):
+                    continue
+                state["inspect_pool"] = pool_name
+                state["inspect_start"] = tick
+                state["inspect_end"] = end
+                state["status"] = "inspected"
+                state["held"] = True
+                pool_busy[pool_name].append((tick, end))
+                return True
+            return False
+
+        horizon = max(repair.deadline for repair in repairs)
+        for tick in range(now, horizon + 1):
+            # The workspace owner's delivery always goes first.
+            owned = workspace_owner_state()
+            if owned is not None:
+                repair, state = owned
+                try_deliver(repair, state, tick)
+            else:
+                waiting = [r for r in repairs
+                           if sim[id(r)]["status"] == "waiting"]
+                waiting.sort(key=lambda r: (
+                    r.inspect_by, r.deadline, accepted_order(r)))
+                for repair in waiting:
+                    if try_inspect(repair, sim[id(repair)], tick):
+                        break
+
+        return all(sim[id(r)]["status"] == "delivered" for r in repairs)
+
+    def _mark_repair_failed(self, repair):
+        repair.status = "failed"
+        # The logical promise is dead and never rerun, but the failed phase's
+        # real pool occupancy stands until its declared endpoint.  The shared
+        # workspace therefore stays blocked until that endpoint, after which
+        # another repair may inspect even though this marker is retained.
+        repair.workspace_held = False
+        if repair.deliver_end is not None:
+            repair.workspace_blocked_until = repair.deliver_end
+        elif repair.inspect_end is not None:
+            repair.workspace_blocked_until = repair.inspect_end
+
+    def _workspace_owner(self):
+        for name in self._repair_order:
+            repair = self._repairs.get(name)
+            if repair is not None and repair.status in ("waiting", "inspected") \
+                    and repair.workspace_held:
+                return repair
+        return None
+
+    def _workspace_blocked_until(self, now):
+        """Earliest tick at which a failed occupancy frees the workspace."""
+        endpoints = [repair.workspace_blocked_until
+                     for repair in self._repairs.values()
+                     if repair.status == "failed"
+                     and repair.workspace_blocked_until is not None
+                     and repair.workspace_blocked_until > now]
+        return min(endpoints) if endpoints else None
 
     @staticmethod
     def _interval_fits(start, duration, window):
@@ -411,6 +728,167 @@ class Schedule:
         due = anchor + skipped * task.period
         return due, skipped, now - due > task.grace
 
+    def _live_repairs(self):
+        return [self._repairs[name] for name in self._repair_order
+                if self._repairs[name].status in ("waiting", "inspected")]
+
+    def _release_finished_repairs(self, now):
+        """Release physical pool occupancies at their declared endpoint.
+
+        A live (waiting/inspected) repair keeps even an ended inspection marker
+        until its delivery starts: the interval records a phase that really ran
+        and remains the workspace's anchor.  Only terminal repairs release a
+        marker whose endpoint has passed, after their hold obligation ends.
+        """
+        for repair in self._repairs.values():
+            if repair.status in ("waiting", "inspected"):
+                continue
+            # delivered or failed: retain the actual occupancy to its endpoint.
+            pool_name = (repair.deliver_pool if repair.deliver_pool is not None
+                         else repair.inspect_pool)
+            if pool_name is None:
+                continue
+            pool_state = self._pools[pool_name]
+            if pool_state.repair is not None \
+                    and pool_state.repair[1] <= now:
+                pool_state.repair = None
+
+    def _fail_infeasible_repairs(self):
+        """Mark promises that real time has made impossible as failed.
+
+        Time cannot be backfilled: a promise with no feasible completion from
+        the real clock tick is failed rather than given fabricated phases, and
+        no callback runs for a phase that never executes.  When promises are
+        jointly over-committed, the least urgent live promise is failed so the
+        remaining commitments stay deliverable.
+        """
+        def urgency(repair):
+            # Smaller is more urgent: inspected (workspace already claimed),
+            # then earlier deadlines, inspection limits, acceptance order.
+            return (0 if repair.status == "inspected" else 1,
+                    repair.deadline, repair.inspect_by,
+                    self._repair_order.index(repair.name))
+
+        while not self._repairs_feasible():
+            live = self._live_repairs()
+            if not live:
+                break
+            victim = max(live, key=urgency)
+            # If dropping the least urgent promise still leaves no feasible
+            # set, this promise was individually impossible anyway; fail it and
+            # loop again to resolve the rest.
+            self._mark_repair_failed(victim)
+
+    def _run_repair_phases(self, now):
+        """Eagerly start/continue at most one repair phase at this tick.
+
+        Repair promises take precedence over periodic maintenance: a repair
+        phase that must run now physically claims its pool, and maintenance
+        observing the claim loses the slot through its ordinary grace logic.
+        Only real occupancies block maintenance; planned intervals do not.
+        """
+        owner = self._workspace_owner()
+        if owner is not None and owner.status == "inspected":
+            self._try_deliver(owner, now)
+            return
+
+        # A failed phase keeps its real occupancy and the shared workspace
+        # blocked until its declared endpoint; no other repair may inspect
+        # before then even if its own candidate pool looks idle.
+        if self._workspace_blocked_until(now) is not None:
+            return
+
+        candidates = [repair for repair in self._live_repairs()
+                      if repair.status == "waiting"]
+        candidates.sort(key=lambda repair: (
+            repair.inspect_by, repair.deadline,
+            self._repair_order.index(repair.name)))
+        for repair in candidates:
+            if self._try_inspect(repair, now):
+                return
+
+    def _try_inspect(self, repair, now):
+        if now < repair.earliest:
+            return False
+        inspect_end = now + repair.inspect_duration
+        if inspect_end > repair.inspect_by:
+            return False
+        for pool_name in repair.inspect_pools:
+            pool_state = self._pools[pool_name]
+            if pool_state.repair is not None or pool_state.run is not None:
+                continue
+            if not self._interval_fits(
+                    now, repair.inspect_duration, pool_state.window):
+                continue
+            # Starting here must leave a feasible completion for every promise.
+            # Validate the locked inspection placement before any callback or
+            # state change, so a rejected attempt leaves nothing behind.
+            if not self._repairs_feasible(
+                    locked={id(repair): (pool_name, now, inspect_end)}):
+                continue
+
+            repair.status = "inspected"
+            repair.inspect_start = now
+            repair.inspect_end = inspect_end
+            repair.inspect_pool = pool_name
+            repair.workspace_held = True
+            pool_state.repair = (now, inspect_end)
+            try:
+                material = repair.inspect(pool_name, now)
+            except BaseException:
+                # The declared occupancy still stands until its endpoint; the
+                # failed promise never runs again and frees the workspace.
+                self._mark_repair_failed(repair)
+                raise
+            repair.material = material
+            return True
+        return False
+
+    def _try_deliver(self, repair, now):
+        if now < repair.inspect_end:
+            return False
+        deliver_end = now + repair.deliver_duration
+        if deliver_end > repair.deadline:
+            return False
+        for pool_name in repair.deliver_pools:
+            pool_state = self._pools[pool_name]
+            # An ended inspection marker only touches the new occupancy at its
+            # endpoint, which half-open semantics allow; only a real overlap or
+            # a concurrent maintenance run blocks this pool.
+            marker = pool_state.repair
+            if marker is not None and marker[1] > now:
+                continue
+            if pool_state.run is not None and _overlaps(
+                    now, deliver_end,
+                    pool_state.run.phase_start, pool_state.run.hold_end):
+                continue
+            if not self._interval_fits(
+                    now, repair.deliver_duration, pool_state.window):
+                continue
+            repair.deliver_start = now
+            repair.deliver_end = deliver_end
+            repair.deliver_pool = pool_name
+            # If delivery uses a different pool than the inspection, clear the
+            # inspection pool's ended marker; it recorded a phase that has run
+            # and no longer represents a live occupancy.
+            if repair.inspect_pool != pool_name:
+                inspect_state = self._pools[repair.inspect_pool]
+                if inspect_state.repair is not None \
+                        and inspect_state.repair[1] <= now:
+                    inspect_state.repair = None
+            # Replace the ended inspection marker (if any) with the live
+            # delivery occupancy starting at this tick.
+            pool_state.repair = (now, deliver_end)
+            try:
+                repair.deliver(pool_name, now, repair.material)
+            except BaseException:
+                self._mark_repair_failed(repair)
+                raise
+            repair.status = "delivered"
+            repair.workspace_held = False
+            return True
+        return False
+
     def advance(self, now):
         if self._running:
             raise RuntimeError("cannot advance recursively")
@@ -424,6 +902,14 @@ class Schedule:
         if self._reports_enabled:
             self._persist_clock(now)
 
+        self._running = True
+        try:
+            outputs = self._advance_locked(now)
+        finally:
+            self._running = False
+        return tuple(outputs)
+
+    def _advance_locked(self, now):
         # Half-open occupancies/windows end exactly at their end tick.  Release
         # terminal failed/completed slots whose hold has ended.  Paused slots
         # with phases remaining keep their pool workspace and are not released.
@@ -436,6 +922,15 @@ class Schedule:
             task = self._maintenance[run.task_name]
             if run.failed or run.next_phase >= len(task.durations):
                 pool_state.run = None
+
+        # Repair pool occupancies likewise release exactly at their endpoint.
+        self._release_finished_repairs(now)
+        # Promises that real time has made impossible fail without callbacks.
+        self._fail_infeasible_repairs()
+
+        # Repair promises run first: a phase due now physically claims its pool
+        # before periodic maintenance candidates are evaluated.
+        self._run_repair_phases(now)
 
         items = []
 
@@ -458,8 +953,11 @@ class Schedule:
             pool_state = self._pools[task.pool]
             # An unstarted slot is eligible only when its pool workspace is
             # free and its complete first phase honors the current promise.
-            if pool_state.run is None and self._interval_fits(
-                    now, task.durations[0], pool_state.window):
+            # A repair phase really occupying the pool is a physical conflict;
+            # merely planned (not yet started) repair intervals are not.
+            if (pool_state.run is None and pool_state.repair is None
+                    and self._interval_fits(
+                        now, task.durations[0], pool_state.window)):
                 items.append((due, name, "start", (task, skipped)))
 
         # Continuation callbacks are ordered by their slot's original due tick
@@ -472,90 +970,89 @@ class Schedule:
             phase = run.next_phase
             if phase >= len(task.durations) or now < run.hold_end:
                 continue
-            if self._interval_fits(now, task.durations[phase], pool_state.window):
+            if (pool_state.repair is None
+                    and self._interval_fits(
+                        now, task.durations[phase], pool_state.window)):
                 items.append((run.due, run.task_name, "phase",
                               (task, pool_state, phase)))
 
         items.sort(key=lambda item: (item[0], item[1]))
 
         outputs = []
-        self._running = True
-        try:
-            for due, name, kind, payload in items:
-                if kind == "old":
-                    job, skipped = payload
-                    # Consume before calling: unknown partial effects are not
-                    # retried.
-                    job.due = due + job.period
-                    allowed = now - due <= job.grace
-                    if allowed:
-                        job.action(due)
-                    outputs.append(Observation(name, due, skipped, allowed))
+        for due, name, kind, payload in items:
+            if kind == "old":
+                job, skipped = payload
+                # Consume before calling: unknown partial effects are not
+                # retried.
+                job.due = due + job.period
+                allowed = now - due <= job.grace
+                if allowed:
+                    job.action(due)
+                outputs.append(Observation(name, due, skipped, allowed))
 
-                elif kind == "expire":
-                    task, skipped = payload
-                    task.next_due = due + task.period
-                    outputs.append(Observation(name, due, skipped, False))
+            elif kind == "expire":
+                task, skipped = payload
+                task.next_due = due + task.period
+                outputs.append(Observation(name, due, skipped, False))
 
-                elif kind == "start":
-                    task, skipped = payload
-                    pool_state = self._pools[task.pool]
+            elif kind == "start":
+                task, skipped = payload
+                pool_state = self._pools[task.pool]
 
-                    # An earlier same-pool candidate in (due, name) order may
-                    # have claimed the shared workspace during this advance.
-                    if pool_state.run is not None:
-                        continue
-                    if not self._interval_fits(
-                            now, task.durations[0], pool_state.window):
-                        continue
+                # An earlier same-pool candidate in (due, name) order may
+                # have claimed the shared workspace during this advance.
+                if pool_state.run is not None \
+                        or pool_state.repair is not None:
+                    continue
+                if not self._interval_fits(
+                        now, task.durations[0], pool_state.window):
+                    continue
 
-                    # Consume the slot before invoking user code.  A raised
-                    # callback is therefore never retried by a same-tick
-                    # re-advance.
-                    task.next_due = due + task.period
-                    run = _Run(
-                        task_name=name,
-                        due=due,
-                        next_phase=1,
-                        phase_start=now,
-                        hold_end=now + task.durations[0],
-                    )
-                    pool_state.run = run
-                    try:
-                        task.action(due, 0, now)
-                    except BaseException:
-                        run.failed = True
-                        raise
-                    outputs.append(Observation(name, due, skipped, True))
+                # Consume the slot before invoking user code.  A raised
+                # callback is therefore never retried by a same-tick
+                # re-advance.
+                task.next_due = due + task.period
+                run = _Run(
+                    task_name=name,
+                    due=due,
+                    next_phase=1,
+                    phase_start=now,
+                    hold_end=now + task.durations[0],
+                )
+                pool_state.run = run
+                try:
+                    task.action(due, 0, now)
+                except BaseException:
+                    run.failed = True
+                    raise
+                outputs.append(Observation(name, due, skipped, True))
 
-                else:  # continuation phase
-                    task, pool_state, phase = payload
-                    run = pool_state.run
-                    if (run is None or run.failed
-                            or run.next_phase != phase
-                            or now < run.hold_end
-                            or not self._interval_fits(
-                                now, task.durations[phase], pool_state.window)):
-                        continue
+            else:  # continuation phase
+                task, pool_state, phase = payload
+                run = pool_state.run
+                if (run is None or run.failed
+                        or pool_state.repair is not None
+                        or run.next_phase != phase
+                        or now < run.hold_end
+                        or not self._interval_fits(
+                            now, task.durations[phase], pool_state.window)):
+                    continue
 
-                    # Reserve the phase's full declared half-open occupancy
-                    # before user code runs, including when it raises.
-                    run.phase_start = now
-                    run.hold_end = now + task.durations[phase]
-                    run.next_phase = phase + 1
-                    try:
-                        task.action(run.due, phase, now)
-                    except BaseException:
-                        run.failed = True
-                        raise
+                # Reserve the phase's full declared half-open occupancy
+                # before user code runs, including when it raises.
+                run.phase_start = now
+                run.hold_end = now + task.durations[phase]
+                run.next_phase = phase + 1
+                try:
+                    task.action(run.due, phase, now)
+                except BaseException:
+                    run.failed = True
+                    raise
 
-            # Reports are a separate promise: sampling accepts one durable
-            # sample, while receiver confirmation releases its delivery slot.
-            self._process_reports(now)
-        finally:
-            self._running = False
-
-        return tuple(outputs)
+        # Reports are a separate promise: sampling accepts one durable
+        # sample, while receiver confirmation releases its delivery slot.
+        self._process_reports(now)
+        return outputs
 
     def _persist_clock(self, now):
         with self._db:
