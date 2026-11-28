@@ -40,6 +40,81 @@ class Observation:
     ran: bool
 
 
+@dataclass(frozen=True)
+class PrerequisiteVersion:
+    """One prerequisite's immutable, fully successful data version.
+
+    The token handed to a dependent task carries one of these per declared
+    prerequisite.  ``due`` is the prerequisite slot whose complete success
+    produced the version; ``completed_at`` is the tick at which its final
+    phase returned normally; ``version`` is the opaque immutable version
+    identifier read from the prerequisite's versioned data source.
+    """
+
+    name: str
+    due: int
+    completed_at: int
+    version: object
+
+
+@dataclass(frozen=True)
+class CompletionToken:
+    """Immutable token naming one fully verified data version per prerequisite.
+
+    Dependent maintenance callbacks receive this object instead of the plain
+    legacy arguments.  It is frozen and hashable: its identity pins exactly
+    one successful attempt of every prerequisite for the whole dependent
+    slot, so later prerequisite attempts (success, failure, or in progress)
+    can never change the version a started downstream is working from.
+    """
+
+    due: int
+    started_at: int
+    prerequisites: tuple  # tuple[PrerequisiteVersion]
+
+    @property
+    def prerequisite_names(self):
+        return tuple(item.name for item in self.prerequisites)
+
+    def version_of(self, name):
+        for item in self.prerequisites:
+            if item.name == name:
+                return item.version
+        raise KeyError(name)
+
+    def completed_at_of(self, name):
+        for item in self.prerequisites:
+            if item.name == name:
+                return item.completed_at
+        raise KeyError(name)
+
+    def due_of(self, name):
+        for item in self.prerequisites:
+            if item.name == name:
+                return item.due
+        raise KeyError(name)
+
+
+@dataclass
+class _Attempt:
+    """The newest *actual* attempt of one maintenance task.
+
+    State is ``"running"`` from the first phase callback until the slot ends,
+    then ``"succeeded"`` (every phase returned normally and the final phase
+    occupied to its endpoint) or ``"failed"`` (any callback raised).  A mere
+    first-callback return, an ``Observation.ran`` flag, or an older record
+    never upgrades a running attempt into a success.  Creating a new attempt
+    immediately invalidates the previous one for any downstream that has not
+    started yet.
+    """
+
+    due: int
+    state: str  # running | succeeded | failed
+    started_at: int
+    completed_at: object = None
+    version: object = None
+
+
 @dataclass
 class _Job:
     due: int
@@ -58,6 +133,10 @@ class _MaintenanceTask:
     durations: tuple
     action: object
     next_due: int
+    requires: tuple = ()
+    max_age: object = None  # None means no freshness bound
+    version_source: object = None
+    latest_attempt: object = None
 
 
 @dataclass
@@ -70,6 +149,11 @@ class _Run:
     phase_start: int
     hold_end: int
     failed: bool = False
+    token: object = None
+    # (source, version) pairs retained for Route A; released exactly once,
+    # after the final phase returns (or when the run is abandoned on failure).
+    retained: tuple = ()
+    released: bool = False
 
 
 @dataclass
@@ -509,6 +593,7 @@ class Schedule:
         self._repair_order = []
         self._pools = {}
         self._retirement = None
+        self._maintenance_sealed = False
         self._clock = None
         self._running = False
         self._db = None
@@ -655,7 +740,8 @@ class Schedule:
             raise ValueError("invalid periodic job")
         self._jobs[name] = _Job(first, period, grace, action)
 
-    def add_maintenance(self, name, *, first, period, grace, pool, durations, action):
+    def add_maintenance(self, name, *, first, period, grace, pool, durations,
+                        action, requires=(), max_age=None):
         if self._running:
             raise RuntimeError("cannot alter a schedule during advance")
 
@@ -686,6 +772,39 @@ class Schedule:
                for d in registered_durations):
             raise ValueError("phase durations must be integers from 1 to 10^6")
 
+        # Dependency declarations are checked for local consistency here; the
+        # whole graph is closed and cycle-checked once, before the first
+        # advance, so unknown prerequisites and eventually cyclic graphs are
+        # both refused before any callback can run.
+        if not isinstance(requires, (list, tuple)):
+            raise ValueError("requires must be a list or tuple of task names")
+        registered_requires = tuple(requires)
+        if len(set(registered_requires)) != len(registered_requires):
+            raise ValueError("requires must list unique prerequisite names")
+        if any(type(prereq) is not str or not prereq
+               for prereq in registered_requires):
+            raise ValueError("requires must contain nonempty task name strings")
+        if name in registered_requires:
+            raise ValueError("a maintenance task cannot require itself")
+        if any(prereq not in self._maintenance
+               for prereq in registered_requires):
+            raise ValueError("requires names an unregistered maintenance task")
+        if self._maintenance_sealed:
+            # The graph was already closed once; a late edge must keep every
+            # contract that the initial closure enforced.
+            for prereq in registered_requires:
+                if self._maintenance[prereq].version_source is None:
+                    raise ValueError(
+                        f"prerequisite {prereq!r} has no attached version source")
+            self._assert_acyclic(name)
+
+        if max_age is not None:
+            if not registered_requires:
+                raise ValueError("max_age is only meaningful with requires")
+            if not _is_int(max_age) or not 0 <= max_age <= MAX_PLANNED_TICK:
+                raise ValueError(
+                    "max_age must be a non-boolean integer from 0 to 10^12")
+
         if len(self._maintenance) >= MAX_MAINTENANCE_TASKS:
             raise ValueError("at most 256 maintenance tasks are supported")
         if pool not in self._pools and len(self._pools) >= MAX_POOLS:
@@ -700,10 +819,82 @@ class Schedule:
             durations=registered_durations,
             action=action,
             next_due=first,
+            requires=registered_requires,
+            max_age=max_age,
         )
         self._maintenance[name] = task
         if pool not in self._pools:
             self._pools[pool] = _Pool()
+
+    def attach_version_source(self, name, source):
+        """Bind the versioned, immutable data source of a maintenance task.
+
+        A task that is named by another task's ``requires`` must expose its
+        verified data versions through a source providing
+        ``current_version()``, ``read(version)``, ``retain(version)`` and
+        ``release(version)``.  Route A retains the exact successful version
+        for the whole dependent slot and releases it only after the slot's
+        final phase returns, so retained versions must remain readable and
+        cannot be cleaned up early.
+        """
+        if self._running:
+            raise RuntimeError("cannot alter a schedule during advance")
+        if type(name) is not str or name not in self._maintenance:
+            raise ValueError("unknown maintenance task")
+        if not all(callable(getattr(source, method, None)) for method in
+                   ("current_version", "read", "retain", "release")):
+            raise ValueError(
+                "version source must provide callable current_version(), "
+                "read(version), retain(version), and release(version)")
+        task = self._maintenance[name]
+        if task.version_source is not None:
+            raise ValueError("the maintenance task already has a version source")
+        task.version_source = source
+
+    def _seal_maintenance_graph(self):
+        """Close the dependency graph before the first advance runs callbacks.
+
+        Every prerequisite must be registered, every prerequisite must expose
+        a versioned source, and the graph must be acyclic.  Declarations made
+        after this point are locally validated the same way; the acyclic
+        guarantee is re-checked on every new edge before it is accepted.
+        """
+        if self._maintenance_sealed:
+            return
+        for task in self._maintenance.values():
+            for prereq in task.requires:
+                if prereq not in self._maintenance:
+                    raise ValueError(
+                        f"task {task.name!r} requires unknown task {prereq!r}")
+                if self._maintenance[prereq].version_source is None:
+                    raise ValueError(
+                        f"prerequisite {prereq!r} has no attached version source")
+            self._assert_acyclic(task.name)
+        self._maintenance_sealed = True
+
+    def _assert_acyclic(self, start):
+        """Iterative DFS refusing any reachable dependency cycle."""
+        visiting = set()
+        visited = set()
+        stack = [(start, 0)]
+        while stack:
+            node, index = stack[-1]
+            task = self._maintenance.get(node)
+            edges = task.requires if task is not None else ()
+            if index == 0:
+                if node in visiting:
+                    raise ValueError("maintenance dependency graph has a cycle")
+                if node in visited:
+                    stack.pop()
+                    continue
+                visiting.add(node)
+            if index < len(edges):
+                stack[-1] = (node, index + 1)
+                stack.append((edges[index], 0))
+            else:
+                visiting.discard(node)
+                visited.add(node)
+                stack.pop()
 
     def attach_backup_retirement(self, name, retention):
         """Bind a backup media retirement to a single-phase maintenance task.
@@ -1120,6 +1311,82 @@ class Schedule:
         due = anchor + skipped * task.period
         return due, skipped, now - due > task.grace
 
+    def _release_run_retentions(self, run):
+        """Release every retained prerequisite version, exactly once.
+
+        Route A keeps the immutable versions pinned for the whole dependent
+        slot; the pin is dropped only after the final phase callback (or when
+        the run is abandoned because a phase failed).  Nothing is released
+        twice, and an in-progress slot never loses its pinned version.
+        """
+        if run.released or not run.retained:
+            run.released = True
+            return
+        for source, version in run.retained:
+            source.release(version)
+        run.retained = ()
+        run.released = True
+
+    def _prerequisite_ready(self, task, now):
+        """Whether every prerequisite authorizes starting a new slot now.
+
+        Authorization requires the prerequisite's newest *actual* attempt to
+        be a complete success -- all phase callbacks returned normally and
+        the final phase occupied to its endpoint -- still fresh under
+        ``max_age``.  A running or failed attempt, or a newer attempt started
+        after the last success, authorizes nothing; an old success alone
+        (for example a first-callback return) is never enough.
+        """
+        for prereq_name in task.requires:
+            prereq = self._maintenance[prereq_name]
+            attempt = prereq.latest_attempt
+            if attempt is None or attempt.state != "succeeded":
+                return False
+            if task.max_age is not None \
+                    and now - attempt.completed_at > task.max_age:
+                return False
+        return True
+
+    def _build_token(self, task, due, now):
+        """Pin one immutable successful version per prerequisite (Route A).
+
+        Each prerequisite's complete success is snapshotted into a frozen
+        ``CompletionToken`` and its version retained on the versioned source
+        for the entire dependent slot.  Later prerequisite attempts, source
+        cleanups, or failures cannot alter the token or free the retained
+        version before this slot's final phase ends.
+        """
+        entries = []
+        retained = []
+        try:
+            for prereq_name in task.requires:
+                prereq = self._maintenance[prereq_name]
+                attempt = prereq.latest_attempt
+                if attempt is None or attempt.state != "succeeded" \
+                        or (task.max_age is not None
+                            and now - attempt.completed_at > task.max_age):
+                    raise RuntimeError(
+                        f"prerequisite {prereq_name!r} is not ready")
+                source = prereq.version_source
+                version = attempt.version
+                source.retain(version)
+                retained.append((source, version))
+                entries.append(PrerequisiteVersion(
+                    name=prereq_name,
+                    due=attempt.due,
+                    completed_at=attempt.completed_at,
+                    version=version,
+                ))
+        except BaseException:
+            # A refused retain must leave no partial pins behind and must not
+            # consume the candidate slot; the caller re-evaluates later.
+            for source, version in retained:
+                source.release(version)
+            raise
+        token = CompletionToken(due=due, started_at=now,
+                                prerequisites=tuple(entries))
+        return token, tuple(retained)
+
     def _live_repairs(self):
         return [self._repairs[name] for name in self._repair_order
                 if self._repairs[name].status in ("waiting", "inspected")]
@@ -1291,6 +1558,9 @@ class Schedule:
         if self._clock is not None and now < self._clock:
             raise ValueError("time must be a monotone nonnegative integer")
         self._clock = now
+        # Dependency declarations must form a closed, acyclic graph before the
+        # first advance can invoke any callback.
+        self._seal_maintenance_graph()
         if self._reports_enabled:
             self._persist_clock(now)
 
@@ -1313,6 +1583,9 @@ class Schedule:
                 continue
             task = self._maintenance[run.task_name]
             if run.failed or run.next_phase >= len(task.durations):
+                # Route A: the pinned prerequisite versions outlive neither a
+                # failed slot nor a fully completed one.
+                self._release_run_retentions(run)
                 pool_state.run = None
 
         # Repair pool occupancies likewise release exactly at their endpoint.
@@ -1350,6 +1623,11 @@ class Schedule:
             if (pool_state.run is None and pool_state.repair is None
                     and self._interval_fits(
                         now, task.durations[0], pool_state.window)):
+                # Unready prerequisites hold the slot without consuming it:
+                # no callback runs, no grace budget is spent, and unrelated
+                # tasks (including other pools) advance exactly as before.
+                if task.requires and not self._prerequisite_ready(task, now):
+                    continue
                 items.append((due, name, "start", (task, skipped)))
 
         # Continuation callbacks are ordered by their slot's original due tick
@@ -1399,6 +1677,12 @@ class Schedule:
                 if not self._interval_fits(
                         now, task.durations[0], pool_state.window):
                     continue
+                # Re-check prerequisites at execution time: an earlier
+                # same-tick item may have started a new prerequisite attempt
+                # that invalidated the success this slot was eligible under.
+                # The blocked slot is not consumed and keeps its grace budget.
+                if task.requires and not self._prerequisite_ready(task, now):
+                    continue
 
                 # A bound backup retirement must land every still-promised
                 # restore point on the destination pool before the
@@ -1410,23 +1694,47 @@ class Schedule:
                         and not retirement[1]._migrate_attempt():
                     continue
 
+                # Route A: freeze one successful prerequisite version per
+                # dependency and retain the underlying data before anything
+                # is consumed.  Refusal raises, leaves no partial pin, and
+                # does not consume the slot.
+                token = None
+                retained = ()
+                if task.requires:
+                    token, retained = self._build_token(task, due, now)
+
                 # Consume the slot before invoking user code.  A raised
                 # callback is therefore never retried by a same-tick
                 # re-advance.
                 task.next_due = due + task.period
+                # Starting a new attempt immediately invalidates any older
+                # success for downstream tasks that have not started yet.
+                attempt = _Attempt(due=due, state="running", started_at=now)
+                task.latest_attempt = attempt
                 run = _Run(
                     task_name=name,
                     due=due,
                     next_phase=1,
                     phase_start=now,
                     hold_end=now + task.durations[0],
+                    token=token,
+                    retained=retained,
                 )
                 pool_state.run = run
                 try:
-                    task.action(due, 0, now)
+                    if token is not None:
+                        task.action(due, 0, now, token)
+                    else:
+                        task.action(due, 0, now)
                 except BaseException:
                     run.failed = True
+                    attempt.state = "failed"
+                    # A failed slot may keep using the pool until its hold
+                    # endpoint, but it never publishes, so the pinned
+                    # versions are released immediately.
+                    self._release_run_retentions(run)
                     raise
+                self._finish_phase_if_complete(task, run, attempt, now)
                 outputs.append(Observation(name, due, skipped, True))
 
             else:  # continuation phase
@@ -1445,16 +1753,50 @@ class Schedule:
                 run.phase_start = now
                 run.hold_end = now + task.durations[phase]
                 run.next_phase = phase + 1
+                attempt = task.latest_attempt
                 try:
-                    task.action(run.due, phase, now)
+                    if run.token is not None:
+                        task.action(run.due, phase, now, run.token)
+                    else:
+                        task.action(run.due, phase, now)
                 except BaseException:
                     run.failed = True
+                    if attempt is not None:
+                        attempt.state = "failed"
+                    self._release_run_retentions(run)
                     raise
+                self._finish_phase_if_complete(task, run, attempt, now)
 
         # Reports are a separate promise: sampling accepts one durable
         # sample, while receiver confirmation releases its delivery slot.
         self._process_reports(now)
         return outputs
+
+    def _finish_phase_if_complete(self, task, run, attempt, now):
+        """Record complete success only when the final phase has run to its end.
+
+        A first-phase return or an ``Observation.ran`` flag is not a complete
+        success: the attempt stays ``running`` until every phase callback has
+        returned normally and the final phase's declared occupancy reaches its
+        endpoint.  At that point the producing task's verified version is
+        snapshotted from its (frozen) versioned source.  Dependent slots keep
+        their Route A pins until their own final phase finishes.
+        """
+        if run.next_phase < len(task.durations):
+            return
+        if run.failed or attempt is None:
+            return
+        version = None
+        if task.version_source is not None:
+            version = task.version_source.current_version()
+        attempt.state = "succeeded"
+        attempt.completed_at = now
+        attempt.version = version
+        # Route A: the slot has published its single complete result from the
+        # frozen token, so the pinned versions are released at completion.
+        # The run object may still occupy the pool until its hold endpoint,
+        # but no longer holds any source versions.
+        self._release_run_retentions(run)
 
     def _persist_clock(self, now):
         with self._db:

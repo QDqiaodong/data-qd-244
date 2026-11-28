@@ -48,6 +48,62 @@ schedule.add_maintenance(
   （`ran is False`）的那次 `advance` 中产生一条 `Observation`。后续阶段
   不再产生观察记录；这里的 `ran=True` 只表示首段成功，不表示整个槽完成。
 
+## 维护前置依赖与不可变校验版本（路线甲）
+
+`add_maintenance(...)` 新增两个可选参数，旧式无依赖调用的签名与行为完全
+不变；前置任务通过一个版本数据源登记其已校验数据版本：
+
+```python
+schedule.add_maintenance(
+    "compact-p",
+    first=0, period=100, grace=2, pool="P",
+    durations=(3, 3),
+    action=compact,            # 有依赖时签名为 action(due, phase, now, token)
+    requires=("verify-p",),    # 唯一且已登记的维护任务名；默认 () 表示无依赖
+    max_age=10,                # 可选：前置完整成功的最大允许年龄 tick
+)
+schedule.attach_version_source("verify-p", source)
+```
+
+- `requires` 为列表或元组，名字必须唯一、非空、已登记，且不能包含任务
+  自身；依赖图在**首次 `advance` 前闭合**，未知前置、缺少版本源或最终有环
+  都在任何回调运行前抛 `ValueError`。`max_age` 只在有依赖时有意义，必须
+  是非布尔、非负且不大于 `10**12` 的整数（含等值边界 0 与 `10**12`）。
+- 版本数据源由调用方注入，提供四个方法：`current_version()` 取当前版本
+  标识；`read(version)` 读取某不可变版本；`retain(version)` 保留版本使其
+  不被清理；`release(version)` 释放保留。
+
+**完整成功的判定。** 只有前置任务最近一次**实际尝试**的所有阶段回调都
+正常返回、且最终阶段占用到其声明端点，才算完整成功；首段回调返回、
+`Observation.ran` 或更早的成功记录都不能代替。前置的新尝试一旦开始，
+旧成功对**尚未开始**的下游立即失效；进行中或已失败的尝试都不授权。
+
+**前置新鲜度。** 依赖任务的首段只在每个前置都完整成功且
+`now - completed_at <= max_age` 时才能开始（等值边界授权，再大一个 tick
+即过期）。前置未就绪时，下游不调用回调、不消费仍在宽限内的槽、也不阻挡
+无关任务；宽限过后按原规则只产生一次 `ran=False` 观察。
+
+**采用的版本一致性路线：路线甲（固定并保留不可变版本）。**
+
+1. 下游首段开始时，调度器为每个前置快照一条不可变
+   `PrerequisiteVersion(name, due, completed_at, version)`，组成冻结的
+   `CompletionToken` 传给每一个阶段回调，并在数据源上 `retain` 对应版本。
+2. 令牌不可变：之后前置开始新尝试、产生新版本、失败或源数据清理，都不能
+   改变该下游已绑定的版本；全部阶段只能读取令牌中的同一版本，禁止每阶段
+   随手读最新版本而把一个压实结果混成多个版本。
+3. 保留资源在整个下游槽运行期间不得提前释放；因此并发的新校验、源清理都
+   无法回收该版本。只有末段完成（发布唯一完整结果之后）或槽失败放弃时才
+   `release`，且每个保留恰好释放一次。
+4. 同一计划槽至多发布一次完整结果；同 tick 重推不会重复阶段或重复发布。
+   前置回调抛错仍按原契约原样传播，失败不授权下游，其他独立池任务照常
+   推进。
+
+`CompletionToken` 可读字段：`due`、`started_at`、`prerequisites`，以及
+`prerequisite_names`、`version_of(name)`、`completed_at_of(name)`、
+`due_of(name)`。无依赖任务的回调继续使用 `action(due, phase, now)` 原签名。
+`test_maintenance_dependencies.py` 用记录版本的可控数据源和真实阶段回调
+核对令牌内容、各阶段实际读取版本、保留/清理与唯一发布，无网络、无等待。
+
 ## 前台保护窗口
 
 ```python
