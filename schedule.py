@@ -31,6 +31,15 @@ MAX_RETIRE_OBJECTS = 64
 MAX_RETIRE_POINTS = 8
 MAX_RECORD_DATA = 4096
 
+# Bounds specific to the online backup directory and its two-phase prune.
+# Mounting accepts at most 8 named points and 64 owned objects; the directory
+# grants at most 8 successful appends over its lifetime, and the inter-phase
+# online delta allowance spans 0 to 32768 payload bytes (booleans rejected).
+MAX_ARCHIVE_POINTS = 8
+MAX_ARCHIVE_OBJECTS = 64
+MAX_ARCHIVE_APPENDS = 8
+MAX_ONLINE_DELTA_BYTES = 32768
+
 
 @dataclass(frozen=True)
 class Observation:
@@ -582,6 +591,439 @@ class BackupRetention:
         return (writes, len(created)), created, terminals, obsolete
 
 
+class BackupArchive:
+    """An online directory of append-only restore points on one storage pool.
+
+    The directory owns the whole ``pool`` of the injected ``store`` and uses
+    the existing ``keys/get/put/delete`` interface with the same
+    ``(parent, offset, data)`` record format: a ``None`` parent marks a full
+    record (``offset == 0``), otherwise the parent's restored bytes are
+    overwritten from ``offset`` with ``data``.  Existing objects are read-only
+    and never overwritten; every new record gets a fresh physical key.
+
+    Mounting takes at most 8 named points and 64 owned objects, all of them on
+    legal, acyclic, fully present chains.  Foreground appends publish at most
+    eight further points over the directory's lifetime.  Reads walk the real
+    on-disk parent chain, so readers can restore either through ``restore`` or
+    from a physical head key alone, without any in-memory alias or cache.
+
+    A prune attached through ``Schedule.attach_archive_prune`` reclaims an old
+    root that descendants still depend on, without taking the still-serving
+    disk offline and without ever replacing a public head before success.
+    """
+
+    def __init__(self, store, *, pool, points):
+        if not all(callable(getattr(store, method, None))
+                   for method in ("keys", "get", "put", "delete")):
+            raise ValueError(
+                "store must provide callable keys(pool), get(pool, key), "
+                "put(pool, key, record), and delete(pool, key) methods")
+        if type(pool) is not str or not pool:
+            raise ValueError("pool must be a nonempty pool name")
+        if not isinstance(points, Mapping):
+            raise ValueError("points must map backup names to physical head keys")
+        if not 1 <= len(points) <= MAX_ARCHIVE_POINTS:
+            raise ValueError("the directory accepts 1 to 8 named points")
+
+        self._store = store
+        self._pool = pool
+        self._heads = {}
+        self._used_names = set()
+        self._success_appends = 0
+        self._in_callback = False
+        self._prune = None
+        # Physical object key -> (parent, offset, data) for every object this
+        # directory currently knows about in its owned pool.
+        self._objects = {}
+        # Keys that were produced by a successful foreground ``append``.
+        self._appended = set()
+
+        for name, key in points.items():
+            if not _valid_name(name):
+                raise ValueError("backup names must be 1 to 64 character strings")
+            if name in self._used_names:
+                raise ValueError("backup names must be unique")
+            if type(key) is not str or not key:
+                raise ValueError("physical head keys must be nonempty strings")
+            self._used_names.add(name)
+            self._heads[name] = key
+
+        for key in store.keys(pool):
+            if key in self._objects:
+                raise ValueError("store.keys must not report duplicate keys")
+            self._objects[key] = self._read_record(key)
+        if len(self._objects) > MAX_ARCHIVE_OBJECTS:
+            raise ValueError("at most 64 initial objects are supported")
+
+        for key in self._heads.values():
+            if key not in self._objects:
+                raise ValueError("backup head keys must exist in the pool")
+            self._chain_keys(key)
+
+    # -- read-only introspection ------------------------------------------------
+
+    @property
+    def pool(self):
+        return self._pool
+
+    def head_of(self, name):
+        """Return the physical head key currently readable for ``name``.
+
+        The published head never changes while a prune is in progress; after a
+        successful prune readers must call this again rather than reuse an
+        earlier head key.  Unknown or released names raise ``KeyError``.
+        """
+        if type(name) is not str or name not in self._heads:
+            raise KeyError(name)
+        return self._heads[name]
+
+    def restore(self, name):
+        """Restore the named point's full bytes by walking the on-disk chain."""
+        return self._restore_disk(self.head_of(name))
+
+    # -- foreground mutation ----------------------------------------------------
+
+    def append(self, name, *, parent, offset, data):
+        """Append one delta under the currently named point ``parent``.
+
+        Returns ``True`` only after the single new record is durably written
+        and the new name becomes readable.  Capacity exhaustion, an exhausted
+        inter-phase online delta allowance, or an ``OSError`` from ``put``
+        return ``False`` without publishing the name or spending the
+        successful-append allowance, so the request may be retried.  Invalid
+        arguments, duplicate names, or out-of-bounds records raise
+        ``ValueError``; an unknown or released parent raises ``KeyError``.
+        """
+        if self._in_callback:
+            raise RuntimeError("cannot append backups during a maintenance callback")
+        if not _valid_name(name):
+            raise ValueError("backup names must be 1 to 64 character strings")
+        if name in self._used_names:
+            raise ValueError("a successfully used backup name cannot be reused")
+        if type(parent) is not str or parent not in self._heads:
+            raise KeyError(parent)
+        if not _is_int(offset) or offset < 0:
+            raise ValueError("a record offset must be a nonnegative integer")
+        if not isinstance(data, (bytes, bytearray)) \
+                or not 1 <= len(data) <= MAX_RECORD_DATA:
+            raise ValueError("record data must be 1 to 4096 bytes")
+
+        parent_bytes = self._restore_disk(self._heads[parent])
+        if offset + len(data) > len(parent_bytes):
+            raise ValueError("the delta must stay inside the parent's bytes")
+        if len(self._heads) >= MAX_ARCHIVE_POINTS:
+            return False
+        if self._success_appends >= MAX_ARCHIVE_APPENDS:
+            return False
+        prune = self._prune
+        if prune is not None and prune.window_open and not prune.done:
+            if prune.online_used + len(data) > prune.online_delta_bytes:
+                return False
+
+        key = self._fresh_key()
+        record = (self._heads[parent], offset, bytes(data))
+        try:
+            self._store.put(self._pool, key, record)
+        except OSError:
+            # A refused put created nothing; the name stays unpublished and no
+            # allowance (successful appends or online delta) is spent.
+            return False
+
+        self._objects[key] = record
+        self._appended.add(key)
+        self._heads[name] = key
+        self._used_names.add(name)
+        self._success_appends += 1
+        if prune is not None and prune.window_open and not prune.done:
+            prune.online_used += len(data)
+        return True
+
+    def release(self, name):
+        """Drop the name without deleting records a descendant may still use.
+
+        A released name can no longer be read, released again, or used as an
+        append parent.  Unknown or already released names raise ``KeyError``.
+        Releasing a name never refunds the inter-phase online delta allowance.
+        """
+        if self._in_callback:
+            raise RuntimeError("cannot release backups during a maintenance callback")
+        if type(name) is not str or name not in self._heads:
+            raise KeyError(name)
+        del self._heads[name]
+
+    # -- hooks driven only by the bound Schedule --------------------------------
+
+    def _enter_callback(self):
+        self._in_callback = True
+
+    def _exit_callback(self):
+        self._in_callback = False
+
+    def _bind_prune(self, binding):
+        self._prune = binding
+
+    def _chain_contains(self, key, target):
+        return target in self._chain_keys(key)
+
+    def _read_record(self, key):
+        record = self._store.get(self._pool, key)
+        try:
+            parent, offset, data = record
+        except (TypeError, ValueError):
+            raise ValueError(
+                "records must be (parent, offset, data) tuples") from None
+        if parent is not None and type(parent) is not str:
+            raise ValueError("a record parent must be None or an object key")
+        if not _is_int(offset) or offset < 0:
+            raise ValueError("a record offset must be a nonnegative integer")
+        if parent is None and offset != 0:
+            raise ValueError("full records must start at offset 0")
+        if not isinstance(data, (bytes, bytearray)) \
+                or not 1 <= len(data) <= MAX_RECORD_DATA:
+            raise ValueError("record data must be 1 to 4096 bytes")
+        return parent, offset, bytes(data)
+
+    def _chain_keys(self, key):
+        """Terminal-first keys from ``key`` up to its full root record."""
+        order = []
+        current = key
+        while current not in order:
+            if current not in self._objects:
+                raise ValueError("backup chains must be acyclic and complete")
+            order.append(current)
+            parent, _, _ = self._objects[current]
+            if parent is None:
+                return order
+            current = parent
+        raise ValueError("backup chains must be acyclic and complete")
+
+    def _restore_disk(self, key):
+        """Restore full bytes for a physical key straight from the store.
+
+        Every link is read through ``store.get`` rather than an in-memory
+        alias, so an independent reader holding only the head key can follow
+        the physical parent chain itself and reach identical bytes.
+        """
+        order = []
+        current = key
+        seen = set()
+        while current not in seen:
+            parent, _offset, _data = self._read_record(current)
+            order.append(current)
+            seen.add(current)
+            if parent is None:
+                break
+            current = parent
+        else:
+            raise ValueError("backup chains must be acyclic and complete")
+
+        restored = None
+        for chain_key in reversed(order):
+            _parent, offset, data = self._read_record(chain_key)
+            if restored is None:
+                restored = data
+            else:
+                restored = restored[:offset] + data \
+                    + restored[offset + len(data):]
+        return restored
+
+    def _fresh_key(self):
+        suffix = 0
+        candidate = "obj-0"
+        while candidate in self._objects:
+            suffix += 1
+            candidate = f"obj-{suffix}"
+        return candidate
+
+    def _fresh_prune_key(self, label):
+        base = f"prune/{label}"
+        candidate = base
+        suffix = 0
+        while candidate in self._objects:
+            suffix += 1
+            candidate = f"{base}#{suffix}"
+        return candidate
+
+    def _maintenance_put(self, key, record, budget):
+        """Issue one maintenance write, counting failed puts against budget.
+
+        A write that would exceed the remaining allowance raises ``OSError``
+        without touching the store; a store-level refusal propagates the same
+        way.  Either way the caller aborts the attempt and retains no object.
+        """
+        size = len(record[2])
+        if size > budget:
+            raise OSError("maintenance write would exceed the phase quota")
+        self._store.put(self._pool, key, record)
+        return size
+
+    def prune_prepare(self, old_root):
+        """Phase 0: stage full mirrors for named points still on the old root.
+
+        Public heads and the old branch are never touched here.  The write
+        allowance for this attempt is the number of depending named points
+        multiplied by the old root's full byte length, which exactly bounds the
+        chosen mirror layout.  Returns ``False`` (without running any user
+        callback or consuming the slot) when a maintenance ``put`` raises
+        ``OSError``; useful staging from earlier attempts is retained.
+        """
+        prune = self._prune
+        root_length = len(self._restore_disk(old_root))
+        depending = [(name, key) for name, key in self._heads.items()
+                     if self._chain_contains(key, old_root)]
+        budget = root_length * len(depending)
+        prune.prepared_heads = tuple(key for _name, key in depending)
+        staging = dict(prune.useful_staging or {})
+        try:
+            for _name, key in depending:
+                if key in staging:
+                    continue
+                mirror = (None, 0, self._restore_disk(key))
+                fresh = self._fresh_prune_key(f"stage-{len(staging)}")
+                budget -= self._maintenance_put(fresh, mirror, budget)
+                self._objects[fresh] = mirror
+                staging[key] = fresh
+        except OSError:
+            # Keep every staged mirror that did land: it is still byte-exact
+            # because no public head changes before the prune commits.
+            prune.useful_staging = staging
+            return False
+        prune.useful_staging = staging
+        return True
+
+    def prune_finalize(self, online_delta_bytes):
+        """Phase 1: move every surviving chain off the old root and reclaim it.
+
+        The phase write allowance is exactly ``online_delta_bytes`` and never
+        carries phase-0 leftovers.  Staged full mirrors absorb the points that
+        were named in phase 0; the only new writes graft records appended
+        during the online window, whose total payload cannot exceed that same
+        allowance.  All obsolete objects (the old root, its dead branch and
+        useless staging) are physically deleted before the directory commits,
+        so a failed delete leaves every public head and the old root intact.
+        Returns ``False`` without running the user callback when a maintenance
+        ``put`` or the old-root deletion raises ``OSError``.
+        """
+        prune = self._prune
+        budget = online_delta_bytes
+        staging = dict(prune.useful_staging or {})
+        rekey = dict(prune.rekey or {})
+        grafts = dict(prune.persisted_grafts or {})
+
+        # Staged mirrors are valid replacement parents for every head that was
+        # named when phase 0 prepared, including heads released since then.
+        for old_key, mirror_key in staging.items():
+            rekey.setdefault(old_key, mirror_key)
+
+        # Re-graft every appended record whose chain still crosses the old
+        # root, walking rootward so the new parent is already known.
+        try:
+            for head_key in list(self._heads.values()):
+                if not self._chain_contains(head_key, prune.old_root):
+                    continue
+                for key in reversed(self._chain_keys(head_key)):
+                    if key not in self._appended or key in rekey:
+                        continue
+                    parent, offset, data = self._objects[key]
+                    new_parent = rekey.get(parent, parent)
+                    if new_parent == parent:
+                        continue
+                    fresh = self._fresh_prune_key(f"graft-{len(grafts)}")
+                    record = (new_parent, offset, data)
+                    budget -= self._maintenance_put(fresh, record, budget)
+                    self._objects[fresh] = record
+                    grafts[fresh] = record
+                    rekey[key] = fresh
+        except OSError:
+            # Persist the useful grafts: their chains stay readable and they
+            # cut the next attempt's required writes, still within its budget.
+            prune.persisted_grafts = grafts
+            prune.rekey = rekey
+            prune.useful_staging = staging
+            return False
+
+        new_heads = {}
+        for name, key in self._heads.items():
+            new_heads[name] = rekey.get(key, key)
+
+        # No surviving physical chain may still pass through the old root.
+        for key in new_heads.values():
+            if self._chain_contains(key, prune.old_root):
+                prune.persisted_grafts = grafts
+                prune.rekey = rekey
+                prune.useful_staging = staging
+                return False
+
+        reachable = set()
+        stack = list(new_heads.values())
+        while stack:
+            key = stack.pop()
+            if key in reachable:
+                continue
+            reachable.add(key)
+            parent, _offset, _data = self._objects[key]
+            if parent is not None:
+                stack.append(parent)
+
+        obsolete = [key for key in self._objects if key not in reachable]
+        try:
+            # The old root is deleted before the directory commits, and before
+            # the other obsolete objects, so its failure is observable with all
+            # heads and restores unchanged and a retry is still possible.
+            if prune.old_root in obsolete:
+                self._store.delete(self._pool, prune.old_root)
+                obsolete.remove(prune.old_root)
+            for key in obsolete:
+                self._store.delete(self._pool, key)
+        except OSError:
+            prune.persisted_grafts = grafts
+            prune.rekey = rekey
+            prune.useful_staging = staging
+            return False
+
+        # Directory commit: only now do public heads change.
+        for key in obsolete:
+            self._objects.pop(key, None)
+        self._objects.pop(prune.old_root, None)
+        for old_key in rekey:
+            self._objects.pop(old_key, None)
+            if old_key in self._appended:
+                self._appended.discard(old_key)
+                self._appended.add(rekey[old_key])
+        self._heads = new_heads
+        prune.done = True
+        prune.window_open = False
+        prune.useful_staging = {}
+        prune.persisted_grafts = {}
+        prune.rekey = {}
+        return True
+
+
+@dataclass
+class _PruneBinding:
+    """The single in-process two-phase prune bound to one ``BackupArchive``."""
+
+    task_name: str
+    old_root: str
+    online_delta_bytes: int
+    schedule: object
+    # Named heads depending on the old root, snapshotted for one phase-0 prep
+    # attempt.  ``useful_staging`` maps an old head key to its staged full
+    # mirror and survives aborted attempts until the prune commits.
+    prepared_heads: tuple = ()
+    useful_staging: dict = None
+    # Graft records (parent, offset, data) already created by an aborted
+    # phase-1 attempt, keyed by the new physical key.
+    persisted_grafts: dict = None
+    # Maps an old physical key to the replacement its descendants must use.
+    rekey: dict = None
+    # The online delta window opens when the phase-0 callback returns normally
+    # and closes when the prune succeeds or the owning slot fails.
+    window_open: bool = False
+    online_used: int = 0
+    done: bool = False
+
+
 class Schedule:
     """Coalesce missed slots, then check the newest slot's execution deadline."""
 
@@ -593,6 +1035,7 @@ class Schedule:
         self._repair_order = []
         self._pools = {}
         self._retirement = None
+        self._archive_prune = None
         self._maintenance_sealed = False
         self._clock = None
         self._running = False
@@ -921,6 +1364,65 @@ class Schedule:
             raise ValueError("retention is already bound to a schedule")
         self._retirement = (name, retention)
         retention._schedule = self
+
+    def attach_archive_prune(self, name, archive, *, old_root, online_delta_bytes):
+        """Bind one two-phase old-root reclamation to an online backup archive.
+
+        The named maintenance task must be registered on the archive's pool,
+        declare exactly two phases, and have no prerequisite.  One schedule and
+        one archive each bind at most one prune, and the pool cannot already
+        host a backup-media retirement.  ``old_root`` is a complete record that
+        remains on the disk but has no named head at binding time, while it may
+        still be an ancestor of descendants.  Binding errors raise
+        ``ValueError``; archive mutation inside maintenance callbacks raises
+        ``RuntimeError``.
+        """
+        if self._running:
+            raise RuntimeError("cannot alter a schedule during advance")
+        if not isinstance(archive, BackupArchive):
+            raise ValueError("archive must be a BackupArchive")
+        if type(name) is not str or name not in self._maintenance:
+            raise ValueError("unknown maintenance task")
+        task = self._maintenance[name]
+        if task.pool != archive.pool:
+            raise ValueError("the task's pool must be the archive pool")
+        if task.requires:
+            raise ValueError("an archive prune task must have no prerequisites")
+        if len(task.durations) != 2:
+            raise ValueError("an archive prune requires a two-phase task")
+        if not _is_int(online_delta_bytes) \
+                or not 0 <= online_delta_bytes <= MAX_ONLINE_DELTA_BYTES:
+            raise ValueError(
+                "online_delta_bytes must be a non-boolean integer from 0 to 32768")
+        if self._archive_prune is not None:
+            raise ValueError("at most one archive prune per schedule")
+        if self._retirement is not None \
+                and self._retirement[1].source == task.pool:
+            raise ValueError(
+                "the pool already hosts a backup media retirement")
+        if archive._prune is not None:
+            raise ValueError("the archive is already bound to a prune")
+        if type(old_root) is not str or not old_root \
+                or old_root not in archive._objects:
+            raise ValueError("old_root must name an object present in the pool")
+        parent, offset, _data = archive._objects[old_root]
+        if parent is not None or offset != 0:
+            raise ValueError("old_root must be a complete root record")
+        if old_root in archive._heads.values():
+            raise ValueError(
+                "old_root must have no named backup head at binding time")
+
+        binding = _PruneBinding(
+            task_name=name,
+            old_root=old_root,
+            online_delta_bytes=online_delta_bytes,
+            schedule=self,
+            useful_staging={},
+            persisted_grafts={},
+            rekey={},
+        )
+        self._archive_prune = (name, archive, binding)
+        archive._bind_prune(binding)
 
     def add_report(self, name, *, first, period, grace, collect):
         if self._running:
@@ -1694,6 +2196,18 @@ class Schedule:
                         and not retirement[1]._migrate_attempt():
                     continue
 
+                # A bound online prune may perform its phase-0 preparation I/O
+                # only once the original schedule actually lets this phase
+                # start.  A preparation failure runs no user callback, does not
+                # consume the slot, and leaves the old root and every head
+                # untouched; useful staging stays on disk for the retry.
+                prune = self._archive_prune
+                if prune is not None and prune[0] == name:
+                    _prune_name, archive, binding = prune
+                    if not binding.done \
+                            and not archive.prune_prepare(binding.old_root):
+                        continue
+
                 # Route A: freeze one successful prerequisite version per
                 # dependency and retain the underlying data before anything
                 # is consumed.  Refusal raises, leaves no partial pin, and
@@ -1722,11 +2236,20 @@ class Schedule:
                 )
                 pool_state.run = run
                 try:
+                    if prune is not None and prune[0] == name:
+                        archive._enter_callback()
                     if token is not None:
                         task.action(due, 0, now, token)
                     else:
                         task.action(due, 0, now)
                 except BaseException:
+                    if prune is not None and prune[0] == name:
+                        archive._exit_callback()
+                        # A failed user callback ends the slot by the original
+                        # contract: the online window never opens (or closes at
+                        # once), and successful foreground appends are not
+                        # rolled back.
+                        binding.window_open = False
                     run.failed = True
                     attempt.state = "failed"
                     # A failed slot may keep using the pool until its hold
@@ -1734,6 +2257,15 @@ class Schedule:
                     # versions are released immediately.
                     self._release_run_retentions(run)
                     raise
+                else:
+                    if prune is not None and prune[0] == name:
+                        archive._exit_callback()
+                        # From the phase-0 callback's normal return until the
+                        # prune succeeds (or the slot fails), compliant
+                        # foreground appends stay available under the bound
+                        # inter-phase online delta allowance.
+                        if not binding.done:
+                            binding.window_open = True
                 self._finish_phase_if_complete(task, run, attempt, now)
                 outputs.append(Observation(name, due, skipped, True))
 
@@ -1748,6 +2280,19 @@ class Schedule:
                             now, task.durations[phase], pool_state.window)):
                     continue
 
+                # The prune's phase-1 reclamation must fully finish before the
+                # original phase callback starts.  Each attempt gets a fresh
+                # online_delta_bytes allowance with nothing carried over; on an
+                # I/O failure no callback runs, the started phase does not
+                # advance, and the slot stays available for a later tick.
+                prune = self._archive_prune
+                prune_active = (prune is not None
+                                and prune[0] == run.task_name
+                                and not prune[2].done)
+                if prune_active and not prune[1].prune_finalize(
+                        prune[2].online_delta_bytes):
+                    continue
+
                 # Reserve the phase's full declared half-open occupancy
                 # before user code runs, including when it raises.
                 run.phase_start = now
@@ -1755,16 +2300,24 @@ class Schedule:
                 run.next_phase = phase + 1
                 attempt = task.latest_attempt
                 try:
+                    if prune_active:
+                        prune[1]._enter_callback()
                     if run.token is not None:
                         task.action(run.due, phase, now, run.token)
                     else:
                         task.action(run.due, phase, now)
                 except BaseException:
+                    if prune_active:
+                        prune[1]._exit_callback()
+                        prune[2].window_open = False
                     run.failed = True
                     if attempt is not None:
                         attempt.state = "failed"
                     self._release_run_retentions(run)
                     raise
+                else:
+                    if prune_active:
+                        prune[1]._exit_callback()
                 self._finish_phase_if_complete(task, run, attempt, now)
 
         # Reports are a separate promise: sampling accepts one durable
